@@ -1,0 +1,1111 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Create the app files
+        run: |
+          mkdir -p proj/app/src/main/java/com/example/phonewatch
+          cd proj
+
+          cat > settings.gradle << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PhoneWatch"
+          include ':app'
+          EOF
+
+          cat > build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > app/build.gradle << 'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.example.phonewatch'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.phonewatch'
+                  minSdk 17
+                  targetSdk 28
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          dependencies {
+              implementation 'org.conscrypt:conscrypt-android:2.5.2'
+          }
+          EOF
+
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Phone Watch</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <application android:label="@string/app_name"
+                  android:icon="@drawable/ic_launcher">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".PhoneService" android:exported="false" />
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          mkdir -p app/src/main/res/drawable-mdpi app/src/main/res/drawable-hdpi app/src/main/res/drawable-xhdpi app/src/main/res/drawable-xxhdpi app/src/main/res/drawable-xxxhdpi
+
+          python3 - << 'PYEOF'
+          import zlib, struct
+
+          def rr(x, y, x0, y0, x1, y1, r):
+              if x < x0 or x > x1 or y < y0 or y > y1:
+                  return False
+              cx = min(max(x, x0 + r), x1 - r)
+              cy = min(max(y, y0 + r), y1 - r)
+              return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+          def sample(x, y):
+              if not rr(x, y, 0.02, 0.02, 0.98, 0.98, 0.2):
+                  return (0, 0, 0, 0)
+              if rr(x, y, 0.34, 0.20, 0.66, 0.76, 0.02):
+                  if y >= 0.44:
+                      return (60, 200, 90, 255)
+                  return (22, 24, 44, 255)
+              if (x - 0.5) ** 2 + (y - 0.82) ** 2 <= 0.02 ** 2:
+                  return (22, 24, 44, 255)
+              if rr(x, y, 0.30, 0.12, 0.70, 0.88, 0.06):
+                  return (235, 235, 235, 255)
+              return (22, 24, 44, 255)
+
+          def chunk(t, d):
+              c = struct.pack('>I', len(d)) + t + d
+              return c + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+
+          def make(size, path):
+              ss = 3
+              rows = []
+              for py in range(size):
+                  row = bytearray([0])
+                  for px in range(size):
+                      r = g = b = a = 0
+                      for sy in range(ss):
+                          for sx in range(ss):
+                              x = (px + (sx + 0.5) / ss) / size
+                              y = (py + (sy + 0.5) / ss) / size
+                              cr, cg, cb, ca = sample(x, y)
+                              r += cr * ca
+                              g += cg * ca
+                              b += cb * ca
+                              a += ca
+                      if a > 0:
+                          row += bytes([int(r / a), int(g / a), int(b / a), int(a / (ss * ss))])
+                      else:
+                          row += bytes([0, 0, 0, 0])
+                  rows.append(bytes(row))
+              raw = b''.join(rows)
+              data = (b'\x89PNG\r\n\x1a\n'
+                      + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0))
+                      + chunk(b'IDAT', zlib.compress(raw, 9))
+                      + chunk(b'IEND', b''))
+              open(path, 'wb').write(data)
+
+          base = 'app/src/main/res/'
+          make(48, base + 'drawable-mdpi/ic_launcher.png')
+          make(72, base + 'drawable-hdpi/ic_launcher.png')
+          make(96, base + 'drawable-xhdpi/ic_launcher.png')
+          make(144, base + 'drawable-xxhdpi/ic_launcher.png')
+          make(192, base + 'drawable-xxxhdpi/ic_launcher.png')
+          PYEOF
+
+          cat > app/src/main/java/com/example/phonewatch/Net.java << 'EOF'
+          package com.example.phonewatch;
+
+          import org.conscrypt.Conscrypt;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.security.KeyStore;
+          import java.security.Provider;
+
+          import javax.net.ssl.HttpsURLConnection;
+          import javax.net.ssl.SSLContext;
+          import javax.net.ssl.SSLSocketFactory;
+          import javax.net.ssl.TrustManagerFactory;
+
+          class Net {
+
+              static volatile long serverNow = 0;
+              static SSLSocketFactory factory;
+
+              static synchronized SSLSocketFactory ssl() throws Exception {
+                  if (factory == null) {
+                      Provider p = Conscrypt.newProvider();
+                      TrustManagerFactory tmf = TrustManagerFactory.getInstance(
+                              TrustManagerFactory.getDefaultAlgorithm());
+                      tmf.init((KeyStore) null);
+                      SSLContext sc = SSLContext.getInstance("TLSv1.2", p);
+                      sc.init(null, tmf.getTrustManagers(), null);
+                      factory = sc.getSocketFactory();
+                  }
+                  return factory;
+              }
+
+              static HttpURLConnection open(String u) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                  if (c instanceof HttpsURLConnection) {
+                      ((HttpsURLConnection) c).setSSLSocketFactory(ssl());
+                  }
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(25000);
+                  c.setRequestProperty("User-Agent", "PhoneWatch/1.0");
+                  return c;
+              }
+
+              static byte[] get(String u) throws Exception {
+                  HttpURLConnection c = open(u);
+                  int code = c.getResponseCode();
+                  long d = c.getDateHeader("Date", 0);
+                  if (d > 0) serverNow = d;
+                  if (code != 200) {
+                      c.disconnect();
+                      throw new Exception("HTTP " + code);
+                  }
+                  InputStream in = c.getInputStream();
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[4096];
+                  int n;
+                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                  in.close();
+                  c.disconnect();
+                  return out.toByteArray();
+              }
+
+              static int post(String u, String body) throws Exception {
+                  HttpURLConnection c = open(u);
+                  c.setRequestMethod("POST");
+                  c.setDoOutput(true);
+                  byte[] data = body.getBytes("UTF-8");
+                  c.setFixedLengthStreamingMode(data.length);
+                  c.setRequestProperty("Content-Type", "text/plain; charset=utf-8");
+                  OutputStream os = c.getOutputStream();
+                  os.write(data);
+                  os.close();
+                  int code = c.getResponseCode();
+                  c.disconnect();
+                  return code;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/phonewatch/Status.java << 'EOF'
+          package com.example.phonewatch;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.net.wifi.WifiManager;
+          import android.os.BatteryManager;
+
+          import java.io.BufferedReader;
+          import java.io.FileReader;
+          import java.lang.reflect.Method;
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.NetworkInterface;
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Enumeration;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          class Status {
+              int battery = -1;
+              boolean charging = false;
+              boolean full = false;
+              String plug = "";
+              double temp = -1;
+              boolean hotspot = false;
+              int clients = -1;
+              String iface = "";
+              String ip = "";
+
+              static Status read(Context ctx, boolean count) {
+                  Status s = new Status();
+                  Intent b = ctx.registerReceiver(null,
+                          new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                  if (b != null) {
+                      int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                      int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                      if (level >= 0 && scale > 0) s.battery = level * 100 / scale;
+                      int st = b.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                      s.full = st == BatteryManager.BATTERY_STATUS_FULL;
+                      s.charging = st == BatteryManager.BATTERY_STATUS_CHARGING || s.full;
+                      int pl = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+                      if ((pl & BatteryManager.BATTERY_PLUGGED_AC) != 0) s.plug = "AC";
+                      else if ((pl & BatteryManager.BATTERY_PLUGGED_USB) != 0) s.plug = "USB";
+                      else if ((pl & 4) != 0) s.plug = "wireless";
+                      int t = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                      if (t > 0) s.temp = t / 10.0;
+                  }
+
+                  boolean viaApi = false;
+                  try {
+                      WifiManager wm = (WifiManager) ctx.getApplicationContext()
+                              .getSystemService(Context.WIFI_SERVICE);
+                      Method m = wm.getClass().getDeclaredMethod("isWifiApEnabled");
+                      m.setAccessible(true);
+                      viaApi = (Boolean) m.invoke(wm);
+                  } catch (Throwable t) {
+                  }
+                  String[] ifc = findApInterface();
+                  if (ifc != null) {
+                      s.iface = ifc[0];
+                      s.ip = ifc[1];
+                  }
+                  s.hotspot = viaApi || ifc != null;
+                  if (count && s.hotspot && s.iface.length() > 0) {
+                      s.clients = countClients(s.iface, s.ip);
+                  }
+                  return s;
+              }
+
+              static String[] findApInterface() {
+                  try {
+                      Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces();
+                      if (en == null) return null;
+                      for (NetworkInterface ni : Collections.list(en)) {
+                          String n = ni.getName().toLowerCase();
+                          boolean cand = n.startsWith("ap") || n.startsWith("swlan")
+                                  || n.startsWith("softap") || n.equals("wlan1")
+                                  || n.equals("wlan2");
+                          if (!cand) continue;
+                          if (!ni.isUp()) continue;
+                          for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                              if (a instanceof Inet4Address && !a.isLoopbackAddress()
+                                      && !a.isLinkLocalAddress()) {
+                                  return new String[]{ni.getName(), a.getHostAddress()};
+                              }
+                          }
+                      }
+                  } catch (Throwable t) {
+                  }
+                  return null;
+              }
+
+              static List<String[]> readArp() {
+                  BufferedReader br = null;
+                  try {
+                      br = new BufferedReader(new FileReader("/proc/net/arp"));
+                      String line = br.readLine();
+                      if (line == null) return null;
+                      List<String[]> out = new ArrayList<String[]>();
+                      while ((line = br.readLine()) != null) {
+                          String[] p = line.trim().split("\\s+");
+                          if (p.length >= 6) out.add(p);
+                      }
+                      return out;
+                  } catch (Throwable t) {
+                      return null;
+                  } finally {
+                      if (br != null) {
+                          try { br.close(); } catch (Exception e) {}
+                      }
+                  }
+              }
+
+              static void poke(String host) {
+                  try {
+                      DatagramSocket s = new DatagramSocket();
+                      s.send(new DatagramPacket(new byte[]{0}, 1,
+                              InetAddress.getByName(host), 137));
+                      s.close();
+                  } catch (Exception e) {
+                  }
+                  try {
+                      InetAddress.getByName(host).isReachable(300);
+                  } catch (Exception e) {
+                  }
+              }
+
+              static int countClients(String iface, String ip) {
+                  if (readArp() == null) return -1;
+                  String prefix = ip.substring(0, ip.lastIndexOf('.') + 1);
+                  ExecutorService pool = Executors.newFixedThreadPool(32);
+                  for (int i = 1; i <= 254; i++) {
+                      final String host = prefix + i;
+                      if (host.equals(ip)) continue;
+                      pool.execute(new Runnable() {
+                          public void run() {
+                              poke(host);
+                          }
+                      });
+                  }
+                  pool.shutdown();
+                  try {
+                      pool.awaitTermination(15, TimeUnit.SECONDS);
+                  } catch (Exception e) {
+                  }
+                  pool.shutdownNow();
+                  List<String[]> arp = readArp();
+                  if (arp == null) return -1;
+                  Set<String> macs = new HashSet<String>();
+                  for (String[] p : arp) {
+                      if (!p[5].equals(iface)) continue;
+                      if (!p[2].equals("0x2")) continue;
+                      if (p[3].equals("00:00:00:00:00:00")) continue;
+                      if (p[0].equals(ip)) continue;
+                      macs.add(p[3]);
+                  }
+                  return macs.size();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/phonewatch/PhoneService.java << 'EOF'
+          package com.example.phonewatch;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          import org.json.JSONObject;
+
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+
+          public class PhoneService extends Service {
+
+              static final long HEARTBEAT = 8L * 60L * 1000L;
+
+              volatile boolean running = false;
+              Thread worker;
+              PowerManager.WakeLock wl;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              Notification buildNote() {
+                  Notification.Builder b;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationManager nm = (NotificationManager)
+                              getSystemService(NOTIFICATION_SERVICE);
+                      NotificationChannel ch = new NotificationChannel("pw", "Phone Watch",
+                              NotificationManager.IMPORTANCE_LOW);
+                      nm.createNotificationChannel(ch);
+                      b = new Notification.Builder(this, "pw");
+                  } else {
+                      b = new Notification.Builder(this);
+                  }
+                  PendingIntent pi = PendingIntent.getActivity(this, 0,
+                          new Intent(this, MainActivity.class), 0);
+                  b.setContentTitle("Phone Watch is running")
+                          .setContentText("Sending battery and hotspot status")
+                          .setSmallIcon(android.R.drawable.ic_dialog_info)
+                          .setContentIntent(pi);
+                  return b.build();
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  startForeground(1, buildNote());
+                  if (!running) {
+                      running = true;
+                      try {
+                          PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                          wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneWatch");
+                          wl.acquire();
+                      } catch (Exception e) {
+                      }
+                      worker = new Thread(loop);
+                      worker.start();
+                  }
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  if (worker != null) worker.interrupt();
+                  try {
+                      if (wl != null && wl.isHeld()) wl.release();
+                  } catch (Exception e) {
+                  }
+                  super.onDestroy();
+              }
+
+              String json(Status s, long now) throws Exception {
+                  JSONObject o = new JSONObject();
+                  o.put("t", now);
+                  o.put("b", s.battery);
+                  o.put("chg", s.charging);
+                  o.put("full", s.full);
+                  o.put("plug", s.plug);
+                  o.put("temp", s.temp);
+                  o.put("hot", s.hotspot);
+                  o.put("n", s.clients);
+                  return o.toString();
+              }
+
+              Runnable loop = new Runnable() {
+                  public void run() {
+                      SharedPreferences p = getSharedPreferences("pw", MODE_PRIVATE);
+                      long lastSend = 0;
+                      Status last = null;
+                      long day = -1;
+                      int changeSends = 0;
+                      while (running) {
+                          try {
+                              Status s = Status.read(PhoneService.this, true);
+                              long now = System.currentTimeMillis();
+                              long today = now / 86400000L;
+                              if (today != day) {
+                                  day = today;
+                                  changeSends = 0;
+                              }
+                              boolean heartbeat = now - lastSend >= HEARTBEAT;
+                              boolean changed = last != null && (s.charging != last.charging
+                                      || s.hotspot != last.hotspot || s.clients != last.clients);
+                              boolean change = changed && now - lastSend >= 60000L
+                                      && changeSends < 60;
+                              if (last == null || heartbeat || change) {
+                                  String code = p.getString("code", "");
+                                  String result;
+                                  if (code.length() == 0) {
+                                      result = "no pairing code yet";
+                                  } else {
+                                      try {
+                                          int rc = Net.post("https://ntfy.sh/phonewatch-" + code,
+                                                  json(s, now));
+                                          if (rc == 200) {
+                                              result = "sent OK";
+                                              lastSend = now;
+                                              last = s;
+                                              if (!heartbeat) changeSends++;
+                                          } else if (rc == 429) {
+                                              result = "relay is limiting messages (HTTP 429), will retry";
+                                          } else {
+                                              result = "relay said HTTP " + rc;
+                                          }
+                                      } catch (Exception e) {
+                                          result = "failed: " + e.getMessage();
+                                      }
+                                  }
+                                  String when = new SimpleDateFormat("h:mm a", Locale.US)
+                                          .format(new Date());
+                                  p.edit().putString("last", when + " - " + result).apply();
+                              }
+                          } catch (Throwable t) {
+                              p.edit().putString("last", "error: " + t).apply();
+                          }
+                          try {
+                              Thread.sleep(60000L);
+                          } catch (InterruptedException e) {
+                              break;
+                          }
+                      }
+                  }
+              };
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/phonewatch/BootReceiver.java << 'EOF'
+          package com.example.phonewatch;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  SharedPreferences p = c.getSharedPreferences("pw", Context.MODE_PRIVATE);
+                  if (p.getBoolean("running", false)) {
+                      Intent s = new Intent(c, PhoneService.class);
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          c.startForegroundService(s);
+                      } else {
+                          c.startService(s);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/phonewatch/MainActivity.java << 'EOF'
+          package com.example.phonewatch;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import org.json.JSONObject;
+
+          import java.security.SecureRandom;
+
+          public class MainActivity extends Activity {
+
+              static final int ON_MINUTES = 20;
+
+              SharedPreferences prefs;
+              Handler handler = new Handler();
+              String mode = "";
+
+              TextView phoneInfo, phoneSent;
+              Button toggleBtn;
+
+              TextView stateView, batteryView, chargeView, hotspotView, clientsView,
+                      extraView, updatedView;
+              ProgressBar bar;
+
+              Runnable tick = new Runnable() {
+                  public void run() {
+                      if (mode.equals("phone")) {
+                          refreshPhone();
+                      } else if (mode.equals("tablet")) {
+                          pollPhone();
+                      }
+                      handler.postDelayed(this, mode.equals("phone") ? 5000 : 30000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("pw", MODE_PRIVATE);
+                  mode = prefs.getString("mode", "");
+                  show();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  handler.removeCallbacks(tick);
+                  handler.post(tick);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  handler.removeCallbacks(tick);
+              }
+
+              void toast(String s) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+              }
+
+              TextView tv(int size, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setTextSize(size);
+                  if (bold) t.setTypeface(null, Typeface.BOLD);
+                  t.setPadding(0, 10, 0, 10);
+                  return t;
+              }
+
+              void show() {
+                  stateView = null;
+                  bar = null;
+                  phoneInfo = null;
+                  if (mode.equals("phone")) {
+                      showPhone();
+                  } else if (mode.equals("tablet")) {
+                      showTablet();
+                  } else {
+                      showChooser();
+                  }
+              }
+
+              void switchMode() {
+                  prefs.edit().remove("mode").remove("code").apply();
+                  mode = "";
+                  show();
+              }
+
+              // ----- first screen -----
+
+              void showChooser() {
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setPadding(40, 40, 40, 40);
+
+                  TextView t = tv(30, true);
+                  t.setText("Phone Watch");
+                  root.addView(t);
+
+                  TextView d = tv(18, false);
+                  d.setText("Which device is this?\nInstall the app on both, and pick PHONE on the "
+                          + "phone you want to watch and TABLET on the one you watch it from.");
+                  root.addView(d);
+
+                  Button ph = new Button(this);
+                  ph.setText("This is my PHONE (sends updates)");
+                  ph.setTextSize(20);
+                  root.addView(ph);
+
+                  Button tb = new Button(this);
+                  tb.setText("This is my TABLET (shows the phone)");
+                  tb.setTextSize(20);
+                  root.addView(tb);
+
+                  ph.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          mode = "phone";
+                          prefs.edit().putString("mode", mode).apply();
+                          show();
+                      }
+                  });
+                  tb.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          mode = "tablet";
+                          prefs.edit().putString("mode", mode).apply();
+                          show();
+                      }
+                  });
+                  setContentView(root);
+              }
+
+              // ----- phone screen -----
+
+              String ensureCode() {
+                  String c = prefs.getString("code", "");
+                  if (c.length() == 0) {
+                      SecureRandom r = new SecureRandom();
+                      String al = "abcdefghijkmnpqrstuvwxyz23456789";
+                      StringBuilder sb = new StringBuilder();
+                      for (int i = 0; i < 12; i++) sb.append(al.charAt(r.nextInt(al.length())));
+                      c = sb.toString();
+                      prefs.edit().putString("code", c).apply();
+                  }
+                  return c;
+              }
+
+              void showPhone() {
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(30, 30, 30, 30);
+
+                  TextView t = tv(26, true);
+                  t.setText("Phone mode");
+                  root.addView(t);
+
+                  TextView l = tv(16, false);
+                  l.setText("Pairing code. Type this on your tablet:");
+                  root.addView(l);
+
+                  TextView code = tv(34, true);
+                  code.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                  code.setText(ensureCode());
+                  code.setTextIsSelectable(true);
+                  root.addView(code);
+
+                  phoneInfo = tv(18, false);
+                  root.addView(phoneInfo);
+
+                  phoneSent = tv(16, false);
+                  root.addView(phoneSent);
+
+                  toggleBtn = new Button(this);
+                  toggleBtn.setTextSize(20);
+                  root.addView(toggleBtn);
+
+                  Button bat = new Button(this);
+                  bat.setText("Allow in background (recommended)");
+                  root.addView(bat);
+
+                  TextView note = tv(14, false);
+                  note.setText("Updates go out about every 8 minutes, and sooner when charging "
+                          + "or the hotspot changes. Keep the notification; Android needs it "
+                          + "to let the app keep running.");
+                  root.addView(note);
+
+                  Button sw = new Button(this);
+                  sw.setText("Switch mode");
+                  root.addView(sw);
+
+                  toggleBtn.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          if (prefs.getBoolean("running", false)) {
+                              stopService(new Intent(MainActivity.this, PhoneService.class));
+                              prefs.edit().putBoolean("running", false).apply();
+                          } else {
+                              prefs.edit().putBoolean("running", true).apply();
+                              Intent i = new Intent(MainActivity.this, PhoneService.class);
+                              if (Build.VERSION.SDK_INT >= 26) {
+                                  startForegroundService(i);
+                              } else {
+                                  startService(i);
+                              }
+                          }
+                          refreshPhone();
+                      }
+                  });
+
+                  bat.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          if (Build.VERSION.SDK_INT >= 23) {
+                              try {
+                                  startActivity(new Intent(
+                                          Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                          Uri.parse("package:" + getPackageName())));
+                              } catch (Exception e) {
+                                  toast("Open Settings, Apps, Phone Watch, Battery, and choose Unrestricted.");
+                              }
+                          } else {
+                              toast("Not needed on this version of Android.");
+                          }
+                      }
+                  });
+
+                  sw.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          stopService(new Intent(MainActivity.this, PhoneService.class));
+                          prefs.edit().putBoolean("running", false).apply();
+                          switchMode();
+                      }
+                  });
+
+                  sv.addView(root);
+                  setContentView(sv);
+                  refreshPhone();
+              }
+
+              void refreshPhone() {
+                  if (phoneInfo == null) return;
+                  Status s = Status.read(this, false);
+                  String chg = s.full ? "Fully charged" : s.charging
+                          ? "Charging" + (s.plug.length() > 0 ? " (" + s.plug + ")" : "")
+                          : "Not charging";
+                  phoneInfo.setText("Right now on this phone:\nBattery: " + s.battery + "%\n"
+                          + chg + "\nHotspot: " + (s.hotspot ? "ON" : "OFF"));
+                  phoneSent.setText("Last report: " + prefs.getString("last", "nothing sent yet"));
+                  toggleBtn.setText(prefs.getBoolean("running", false)
+                          ? "Stop watching" : "Start watching");
+              }
+
+              // ----- tablet screen -----
+
+              void showTablet() {
+                  ScrollView sv = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(30, 30, 30, 30);
+
+                  final String code = prefs.getString("code", "");
+                  if (code.length() == 0) {
+                      TextView t = tv(26, true);
+                      t.setText("Tablet mode");
+                      root.addView(t);
+                      TextView d = tv(18, false);
+                      d.setText("Open Phone Watch on your phone, choose PHONE, and type the "
+                              + "pairing code it shows here.");
+                      root.addView(d);
+                      final EditText et = new EditText(this);
+                      et.setHint("Pairing code");
+                      et.setSingleLine(true);
+                      root.addView(et);
+                      Button ok = new Button(this);
+                      ok.setText("Connect");
+                      root.addView(ok);
+                      Button sw = new Button(this);
+                      sw.setText("Switch mode");
+                      root.addView(sw);
+                      ok.setOnClickListener(new View.OnClickListener() {
+                          public void onClick(View v) {
+                              String c = et.getText().toString().trim().toLowerCase();
+                              if (!c.matches("[a-z0-9]{6,40}")) {
+                                  toast("That doesn't look like a code. Use only letters and numbers.");
+                                  return;
+                              }
+                              prefs.edit().putString("code", c).apply();
+                              InputMethodManager imm = (InputMethodManager)
+                                      getSystemService(Context.INPUT_METHOD_SERVICE);
+                              imm.hideSoftInputFromWindow(et.getWindowToken(), 0);
+                              show();
+                              pollPhone();
+                          }
+                      });
+                      sw.setOnClickListener(new View.OnClickListener() {
+                          public void onClick(View v) {
+                              switchMode();
+                          }
+                      });
+                      sv.addView(root);
+                      setContentView(sv);
+                      return;
+                  }
+
+                  stateView = tv(30, true);
+                  stateView.setText("Checking ...");
+                  root.addView(stateView);
+
+                  updatedView = tv(16, false);
+                  root.addView(updatedView);
+
+                  batteryView = tv(40, true);
+                  root.addView(batteryView);
+
+                  bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                  bar.setMax(100);
+                  root.addView(bar, new LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 40));
+
+                  chargeView = tv(22, false);
+                  root.addView(chargeView);
+                  hotspotView = tv(22, false);
+                  root.addView(hotspotView);
+                  clientsView = tv(22, false);
+                  root.addView(clientsView);
+                  extraView = tv(16, false);
+                  root.addView(extraView);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  Button refresh = new Button(this);
+                  refresh.setText("Refresh now");
+                  Button change = new Button(this);
+                  change.setText("Change code");
+                  Button sw = new Button(this);
+                  sw.setText("Switch mode");
+                  row.addView(refresh, new LinearLayout.LayoutParams(0,
+                          LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(change, new LinearLayout.LayoutParams(0,
+                          LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  row.addView(sw, new LinearLayout.LayoutParams(0,
+                          LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                  root.addView(row);
+
+                  refresh.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          pollPhone();
+                      }
+                  });
+                  change.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          prefs.edit().remove("code").apply();
+                          show();
+                      }
+                  });
+                  sw.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          switchMode();
+                      }
+                  });
+
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+
+              void pollPhone() {
+                  final String code = prefs.getString("code", "");
+                  if (code.length() == 0) return;
+                  new Thread(new Runnable() {
+                      public void run() {
+                          String err = null;
+                          JSONObject rep = null;
+                          long msgTime = 0;
+                          try {
+                              String text = new String(Net.get("https://ntfy.sh/phonewatch-"
+                                      + code + "/json?poll=1&since=latest"), "UTF-8");
+                              String[] ls = text.split("\n");
+                              for (int i = ls.length - 1; i >= 0 && rep == null; i--) {
+                                  String l = ls[i].trim();
+                                  if (l.length() == 0) continue;
+                                  try {
+                                      JSONObject e = new JSONObject(l);
+                                      if (!"message".equals(e.optString("event"))) continue;
+                                      rep = new JSONObject(e.optString("message"));
+                                      msgTime = e.optLong("time") * 1000L;
+                                  } catch (Exception ignore) {
+                                  }
+                              }
+                          } catch (Exception e) {
+                              err = e.getMessage();
+                          }
+                          final String error = err;
+                          final JSONObject report = rep;
+                          final long mt = msgTime;
+                          runOnUiThread(new Runnable() {
+                              public void run() {
+                                  showReport(report, mt, error);
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              static String ago(long sec) {
+                  if (sec < 90) return "just now";
+                  long min = sec / 60;
+                  if (min < 90) return min + " min ago";
+                  return (min / 60) + " h " + (min % 60) + " min ago";
+              }
+
+              void showReport(JSONObject rep, long msgTime, String err) {
+                  if (!mode.equals("tablet") || stateView == null || bar == null) return;
+                  if (err != null) {
+                      stateView.setText("Can't check right now");
+                      stateView.setTextColor(Color.GRAY);
+                      updatedView.setText("Problem: " + err);
+                      return;
+                  }
+                  if (rep == null) {
+                      stateView.setText("No report yet");
+                      stateView.setTextColor(Color.GRAY);
+                      updatedView.setText("On the phone: pick PHONE mode, tap Start watching, "
+                              + "and check the code matches. The first report can take a minute.");
+                      return;
+                  }
+                  long nowMs = Net.serverNow > 0 ? Net.serverNow : System.currentTimeMillis();
+                  long ageSec = Math.max(0, (nowMs - msgTime) / 1000L);
+                  boolean on = ageSec <= ON_MINUTES * 60L;
+                  stateView.setText(on ? "PHONE IS ON" : "PHONE MAY BE OFF");
+                  stateView.setTextColor(on ? Color.rgb(0, 170, 0) : Color.rgb(210, 0, 0));
+                  updatedView.setText("Last report " + ago(ageSec)
+                          + (on ? "" : " (showing the last known values)"));
+
+                  int b = rep.optInt("b", -1);
+                  batteryView.setText(b >= 0 ? "Battery " + b + "%" : "Battery unknown");
+                  bar.setProgress(Math.max(0, b));
+
+                  boolean chg = rep.optBoolean("chg");
+                  boolean full = rep.optBoolean("full");
+                  String plug = rep.optString("plug");
+                  chargeView.setText(full ? "Fully charged (plugged in)" : chg
+                          ? "Charging" + (plug.length() > 0 ? " (" + plug + ")" : "")
+                          : "Not charging");
+
+                  boolean hot = rep.optBoolean("hot");
+                  hotspotView.setText("Hotspot: " + (hot ? "ON" : "OFF"));
+                  int n = rep.optInt("n", -1);
+                  if (!hot) {
+                      clientsView.setText("Connected devices: none (hotspot is off)");
+                  } else if (n < 0) {
+                      clientsView.setText("Connected devices: unknown (this phone hides the list)");
+                  } else {
+                      clientsView.setText("Connected devices: " + n);
+                  }
+                  double temp = rep.optDouble("temp", -1);
+                  extraView.setText(temp > 0 ? "Battery temperature: " + temp + " C" : "");
+              }
+          }
+          EOF
+
+      - name: Build APK
+        working-directory: proj
+        run: |
+          for i in 1 2 3; do
+            gradle assembleDebug --no-daemon && exit 0
+            echo "Try $i failed, waiting 90 seconds..."
+            sleep 90
+          done
+          exit 1
+
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Phone Watch build ${{ github.run_number }}
+          files: proj/app/build/outputs/apk/debug/app-debug.apk
