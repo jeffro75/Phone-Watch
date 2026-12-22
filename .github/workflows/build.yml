@@ -1,6 +1,3 @@
-
-
-          
 name: Build APK
 
 on:
@@ -66,8 +63,8 @@ jobs:
                   applicationId 'com.example.phonewatch'
                   minSdk 17
                   targetSdk 28
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_1_8
@@ -93,6 +90,8 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -251,7 +250,7 @@ jobs:
                   }
                   c.setConnectTimeout(15000);
                   c.setReadTimeout(25000);
-                  c.setRequestProperty("User-Agent", "PhoneWatch/3.0");
+                  c.setRequestProperty("User-Agent", "PhoneWatch/4.0");
                   return c;
               }
 
@@ -331,6 +330,50 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/example/phonewatch/Halt.java << 'EOF'
+          package com.example.phonewatch;
+
+          import android.app.NotificationManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Handler;
+          import android.os.Looper;
+
+          class Halt {
+
+              static final String ACTION_STOP = "com.example.phonewatch.STOP";
+
+              // Stops everything this app runs in the background. With kill = true the whole
+              // app process is ended a moment later, so nothing is left running.
+              static void stop(Context c, boolean kill) {
+                  final Context app = c.getApplicationContext();
+                  app.getSharedPreferences("pw", Context.MODE_PRIVATE).edit()
+                          .putBoolean("running", false)
+                          .putBoolean("watch", false)
+                          .apply();
+                  try {
+                      app.stopService(new Intent(app, PhoneService.class));
+                  } catch (Exception e) {
+                  }
+                  try {
+                      app.stopService(new Intent(app, WatchService.class));
+                  } catch (Exception e) {
+                  }
+                  try {
+                      ((NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE)).cancelAll();
+                  } catch (Exception e) {
+                  }
+                  if (kill) {
+                      new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                          public void run() {
+                              android.os.Process.killProcess(android.os.Process.myPid());
+                          }
+                      }, 700);
+                  }
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/example/phonewatch/Notes.java << 'EOF'
           package com.example.phonewatch;
 
@@ -355,15 +398,20 @@ jobs:
                   return new Notification.Builder(c);
               }
 
-              static Notification running(Context c, String text) {
+              static Notification running(Context c, String text, Class<?> svc) {
                   Notification.Builder b = builder(c, "pw", "Phone Watch",
                           NotificationManager.IMPORTANCE_LOW);
                   PendingIntent pi = PendingIntent.getActivity(c, 0,
                           new Intent(c, MainActivity.class), 0);
+                  Intent st = new Intent(c, svc);
+                  st.setAction(Halt.ACTION_STOP);
+                  PendingIntent stop = PendingIntent.getService(c,
+                          svc == PhoneService.class ? 11 : 12, st, PendingIntent.FLAG_UPDATE_CURRENT);
                   b.setContentTitle("Phone Watch is running")
                           .setContentText(text)
                           .setSmallIcon(android.R.drawable.ic_dialog_info)
-                          .setContentIntent(pi);
+                          .setContentIntent(pi)
+                          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop app", stop);
                   return b.build();
               }
 
@@ -405,10 +453,13 @@ jobs:
           import android.content.IntentFilter;
           import android.net.wifi.WifiManager;
           import android.os.BatteryManager;
+          import android.os.Build;
 
           import java.io.BufferedReader;
           import java.io.FileReader;
+          import java.lang.reflect.InvocationHandler;
           import java.lang.reflect.Method;
+          import java.lang.reflect.Proxy;
           import java.net.DatagramPacket;
           import java.net.DatagramSocket;
           import java.net.Inet4Address;
@@ -420,6 +471,7 @@ jobs:
           import java.util.HashSet;
           import java.util.List;
           import java.util.Set;
+          import java.util.concurrent.Executor;
           import java.util.concurrent.ExecutorService;
           import java.util.concurrent.Executors;
           import java.util.concurrent.TimeUnit;
@@ -432,8 +484,66 @@ jobs:
               double temp = -1;
               boolean hotspot = false;
               int clients = -1;
+              String how = "";
               String iface = "";
               String ip = "";
+
+              // Filled in by Android's own hotspot callback, when this phone allows it.
+              static volatile int apCount = -1;
+              static volatile int apState = -1;
+              static Object apCb = null;
+              static long apTry = 0;
+
+              static synchronized void registerAp(Context ctx) {
+                  if (Build.VERSION.SDK_INT < 30 || apCb != null) return;
+                  long now = System.currentTimeMillis();
+                  if (now - apTry < 60000L) return;
+                  apTry = now;
+                  try {
+                      WifiManager wm = (WifiManager) ctx.getApplicationContext()
+                              .getSystemService(Context.WIFI_SERVICE);
+                      final Class<?> cbClass = Class.forName("android.net.wifi.WifiManager$SoftApCallback");
+                      Object proxy = Proxy.newProxyInstance(cbClass.getClassLoader(),
+                              new Class<?>[]{cbClass}, new InvocationHandler() {
+                                  public Object invoke(Object p, Method m, Object[] a) {
+                                      String n = m.getName();
+                                      try {
+                                          if (m.getDeclaringClass() == Object.class) {
+                                              if (n.equals("equals")) return p == a[0];
+                                              if (n.equals("hashCode")) return System.identityHashCode(p);
+                                              return "PhoneWatchApCallback";
+                                          }
+                                          if (n.equals("onStateChanged") && a != null && a.length > 0
+                                                  && a[0] instanceof Integer) {
+                                              apState = (Integer) a[0];
+                                          } else if (n.equals("onConnectedClientsChanged") && a != null) {
+                                              for (Object o : a) {
+                                                  if (o instanceof List) apCount = ((List<?>) o).size();
+                                              }
+                                          } else if (n.equals("onNumClientsChanged") && a != null
+                                                  && a.length > 0 && a[0] instanceof Integer) {
+                                              apCount = (Integer) a[0];
+                                          }
+                                      } catch (Throwable t) {
+                                      }
+                                      Class<?> r = m.getReturnType();
+                                      if (r == boolean.class) return false;
+                                      if (r == int.class) return 0;
+                                      if (r == long.class) return 0L;
+                                      return null;
+                                  }
+                              });
+                      Method reg = wm.getClass().getMethod("registerSoftApCallback",
+                              Executor.class, cbClass);
+                      reg.invoke(wm, new Executor() {
+                          public void execute(Runnable r) {
+                              r.run();
+                          }
+                      }, proxy);
+                      apCb = proxy;
+                  } catch (Throwable t) {
+                  }
+              }
 
               static Status read(Context ctx, boolean count) {
                   Status s = new Status();
@@ -454,6 +564,7 @@ jobs:
                       if (t > 0) s.temp = t / 10.0;
                   }
 
+                  registerAp(ctx);
                   boolean viaApi = false;
                   try {
                       WifiManager wm = (WifiManager) ctx.getApplicationContext()
@@ -468,11 +579,31 @@ jobs:
                       s.iface = ifc[0];
                       s.ip = ifc[1];
                   }
-                  s.hotspot = viaApi || ifc != null;
-                  if (count && s.hotspot && s.iface.length() > 0) {
-                      s.clients = countClients(s.iface, s.ip);
+                  s.hotspot = viaApi || ifc != null || apState == 13;
+                  if (!s.hotspot) apCount = -1;
+                  if (count && s.hotspot) {
+                      s.clients = clientCount(ctx, s, true);
                   }
                   return s;
+              }
+
+              // Works out how many devices are on the hotspot. Sets s.how to the method used.
+              static int clientCount(Context ctx, Status s, boolean sweep) {
+                  registerAp(ctx);
+                  s.how = "";
+                  if (!s.hotspot) return -1;
+                  if (apCb != null && apCount >= 0) {
+                      s.how = "Android hotspot list";
+                      return apCount;
+                  }
+                  if (s.iface.length() > 0) {
+                      int n = sweep ? countClients(s.iface, s.ip) : readClients(s.iface, s.ip);
+                      if (n >= 0) {
+                          s.how = "network scan";
+                          return n;
+                      }
+                  }
+                  return -1;
               }
 
               static String[] findApInterface() {
@@ -606,6 +737,7 @@ jobs:
               boolean poke = false;
               int expectChg = -1;
               volatile int clientsNow = -1;
+              volatile String howNow = "";
               volatile int seenChg = -1;
 
               BroadcastReceiver rx = new BroadcastReceiver() {
@@ -643,7 +775,12 @@ jobs:
 
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
-                  startForeground(1, Notes.running(this, "Sending battery and hotspot status"));
+                  if (intent != null && Halt.ACTION_STOP.equals(intent.getAction())) {
+                      Halt.stop(this, true);
+                      return START_NOT_STICKY;
+                  }
+                  startForeground(1, Notes.running(this, "Sending battery and hotspot status",
+                          PhoneService.class));
                   if (!registered) {
                       registered = true;
                       IntentFilter f = new IntentFilter();
@@ -698,12 +835,14 @@ jobs:
                   o.put("temp", s.temp);
                   o.put("hot", s.hotspot);
                   o.put("n", s.clients);
+                  o.put("how", s.how);
                   return o.toString();
               }
 
               // Watches the hotspot and its connected devices, and wakes the sender on changes.
               Runnable counter = new Runnable() {
                   public void run() {
+                      SharedPreferences p = getSharedPreferences("pw", MODE_PRIVATE);
                       long lastSweep = 0;
                       int hotSeen = -1;
                       while (running) {
@@ -717,25 +856,31 @@ jobs:
                                   hotSeen = hot;
                               }
                               int n = -1;
-                              if (s0.hotspot && s0.iface.length() > 0) {
+                              String how = "";
+                              if (s0.hotspot) {
                                   pause = 3000;
                                   long now = System.currentTimeMillis();
-                                  if (now - lastSweep >= 30000L) {
-                                      n = Status.countClients(s0.iface, s0.ip);
-                                      lastSweep = now;
-                                  } else {
-                                      n = Status.readClients(s0.iface, s0.ip);
-                                  }
+                                  boolean sweep = now - lastSweep >= 30000L;
+                                  n = Status.clientCount(PhoneService.this, s0, sweep);
+                                  if (sweep) lastSweep = now;
+                                  how = s0.how;
                               }
+                              howNow = how;
                               if (n != clientsNow) {
                                   clientsNow = n;
                                   wakeIt = true;
                               }
+                              p.edit().putInt("n", n).putString("how", how).apply();
                               if (wakeIt) wake(-1);
                               Thread.sleep(pause);
                           } catch (InterruptedException e) {
                               break;
                           } catch (Throwable t) {
+                              try {
+                                  Thread.sleep(5000);
+                              } catch (InterruptedException e) {
+                                  break;
+                              }
                           }
                       }
                   }
@@ -781,6 +926,7 @@ jobs:
                                   }
                               }
                               s.clients = s.hotspot ? clientsNow : -1;
+                              s.how = s.hotspot ? howNow : "";
 
                               boolean first = last == null;
                               boolean urgent = !first && s.charging != last.charging;
@@ -878,7 +1024,12 @@ jobs:
               @Override
               public int onStartCommand(Intent intent, int flags, int startId) {
                   prefs = getSharedPreferences("pw", MODE_PRIVATE);
-                  startForeground(3, Notes.running(this, "Listening for your phone"));
+                  if (intent != null && Halt.ACTION_STOP.equals(intent.getAction())) {
+                      Halt.stop(this, true);
+                      return START_NOT_STICKY;
+                  }
+                  startForeground(3, Notes.running(this, "Listening for your phone",
+                          WatchService.class));
                   if (!running) {
                       running = true;
                       try {
@@ -1185,10 +1336,13 @@ jobs:
           cat > app/src/main/java/com/example/phonewatch/MainActivity.java << 'EOF'
           package com.example.phonewatch;
 
+          import android.Manifest;
           import android.app.Activity;
+          import android.app.AlertDialog;
           import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
           import android.graphics.Color;
           import android.graphics.Typeface;
           import android.net.Uri;
@@ -1210,6 +1364,8 @@ jobs:
           import org.json.JSONObject;
 
           import java.security.SecureRandom;
+          import java.util.ArrayList;
+          import java.util.List;
 
           public class MainActivity extends Activity {
 
@@ -1253,6 +1409,11 @@ jobs:
                   prefs = getSharedPreferences("pw", MODE_PRIVATE);
                   mode = prefs.getString("mode", "");
                   show();
+                  if (mode.equals("phone")) {
+                      askPhonePerms();
+                      prefs.edit().putBoolean("running", true).apply();
+                      startSvc(PhoneService.class);
+                  }
               }
 
               @Override
@@ -1296,6 +1457,23 @@ jobs:
                   }
               }
 
+              // Location (and Nearby devices on Android 13+) let Android share the hotspot
+              // device list with this app.
+              void askPhonePerms() {
+                  if (Build.VERSION.SDK_INT < 23) return;
+                  List<String> need = new ArrayList<String>();
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission("android.permission.NEARBY_WIFI_DEVICES")
+                          != PackageManager.PERMISSION_GRANTED) {
+                      need.add("android.permission.NEARBY_WIFI_DEVICES");
+                  }
+                  if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), 5);
+              }
+
               void show() {
                   stateView = null;
                   bar = null;
@@ -1319,6 +1497,38 @@ jobs:
                           .remove("rep").apply();
                   mode = "";
                   show();
+              }
+
+              // ----- stop the whole app -----
+
+              Button stopAppButton() {
+                  Button b = new Button(this);
+                  b.setText("STOP APP (stop running in background)");
+                  b.setTextSize(18);
+                  b.setTypeface(null, Typeface.BOLD);
+                  b.setTextColor(Color.WHITE);
+                  b.setBackgroundColor(Color.rgb(200, 0, 0));
+                  b.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          confirmStop();
+                      }
+                  });
+                  return b;
+              }
+
+              void confirmStop() {
+                  new AlertDialog.Builder(this)
+                          .setTitle("Stop Phone Watch?")
+                          .setMessage("This closes the app and stops it running in the background. "
+                                  + "Nothing is sent or listened for until you open Phone Watch again.")
+                          .setPositiveButton("Stop app", new android.content.DialogInterface.OnClickListener() {
+                              public void onClick(android.content.DialogInterface d, int w) {
+                                  Halt.stop(MainActivity.this, true);
+                                  finish();
+                              }
+                          })
+                          .setNegativeButton("Cancel", null)
+                          .show();
               }
 
               // ----- first screen -----
@@ -1353,6 +1563,9 @@ jobs:
                           mode = "phone";
                           prefs.edit().putString("mode", mode).apply();
                           show();
+                          askPhonePerms();
+                          prefs.edit().putBoolean("running", true).apply();
+                          startSvc(PhoneService.class);
                       }
                   });
                   tb.setOnClickListener(new View.OnClickListener() {
@@ -1400,7 +1613,7 @@ jobs:
                   code.setTextIsSelectable(true);
                   root.addView(code);
 
-                  phoneInfo = tv(18, false);
+                  phoneInfo = tv(20, false);
                   root.addView(phoneInfo);
 
                   phoneSent = tv(16, false);
@@ -1414,11 +1627,17 @@ jobs:
                   bat.setText("Allow in background (recommended)");
                   root.addView(bat);
 
+                  Button perm = new Button(this);
+                  perm.setText("Allow hotspot device list (Location)");
+                  root.addView(perm);
+
                   TextView note = tv(14, false);
                   note.setText("Charging, hotspot and device-count changes are sent right away. "
                           + "Otherwise a report goes out about every 10 minutes. Keep the "
                           + "notification; Android needs it to let the app keep running.");
                   root.addView(note);
+
+                  root.addView(stopAppButton());
 
                   Button sw = new Button(this);
                   sw.setText("Switch mode");
@@ -1453,6 +1672,12 @@ jobs:
                       }
                   });
 
+                  perm.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) {
+                          askPhonePerms();
+                      }
+                  });
+
                   sw.setOnClickListener(new View.OnClickListener() {
                       public void onClick(View v) {
                           switchMode();
@@ -1470,8 +1695,18 @@ jobs:
                   String chg = s.full ? "Fully charged" : s.charging
                           ? "Charging" + (s.plug.length() > 0 ? " (" + s.plug + ")" : "")
                           : "Not charging";
+                  String devs;
+                  if (!s.hotspot) {
+                      devs = "Connected devices: none (hotspot is off)";
+                  } else {
+                      int n = prefs.getInt("n", -1);
+                      String how = prefs.getString("how", "");
+                      devs = n >= 0
+                              ? "Connected devices: " + n + (how.length() > 0 ? "  (" + how + ")" : "")
+                              : "Connected devices: unknown (Android is blocking the list on this phone)";
+                  }
                   phoneInfo.setText("Right now on this phone:\nBattery: " + s.battery + "%\n"
-                          + chg + "\nHotspot: " + (s.hotspot ? "ON" : "OFF"));
+                          + chg + "\nHotspot: " + (s.hotspot ? "ON" : "OFF") + "\n" + devs);
                   phoneSent.setText("Last report: " + prefs.getString("last", "nothing sent yet"));
                   toggleBtn.setText(prefs.getBoolean("running", false)
                           ? "Stop watching" : "Start watching");
@@ -1559,9 +1794,9 @@ jobs:
 
                   chargeView = tv(22, false);
                   root.addView(chargeView);
-                  hotspotView = tv(22, false);
+                  hotspotView = tv(28, true);
                   root.addView(hotspotView);
-                  clientsView = tv(22, false);
+                  clientsView = tv(26, true);
                   root.addView(clientsView);
                   extraView = tv(16, false);
                   root.addView(extraView);
@@ -1594,6 +1829,8 @@ jobs:
                   row2.addView(sw, new LinearLayout.LayoutParams(0,
                           LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
                   root.addView(row2);
+
+                  root.addView(stopAppButton());
 
                   refreshAlertBtn();
 
@@ -1723,8 +1960,9 @@ jobs:
                       if (prefs.getString("rep", "").length() == 0) {
                           stateView.setText("No report yet");
                           stateView.setTextColor(Color.GRAY);
-                          updatedView.setText("On the phone: pick PHONE mode, tap Start watching, "
-                                  + "and check the code matches. The first report can take a minute.");
+                          updatedView.setText("On the phone: pick PHONE mode, make sure it says "
+                                  + "\"Stop watching\" on the button, and check the code matches. "
+                                  + "The first report can take a minute.");
                       }
                       return;
                   }
@@ -1748,13 +1986,16 @@ jobs:
 
                   boolean hot = rep.optBoolean("hot");
                   hotspotView.setText("Hotspot: " + (hot ? "ON" : "OFF"));
+                  hotspotView.setTextColor(hot ? Color.rgb(0, 150, 0) : Color.GRAY);
                   int n = rep.optInt("n", -1);
+                  String how = rep.optString("how");
                   if (!hot) {
                       clientsView.setText("Connected devices: none (hotspot is off)");
                   } else if (n < 0) {
-                      clientsView.setText("Connected devices: unknown (this phone hides the list)");
+                      clientsView.setText("Connected devices: UNKNOWN - Android on the phone is blocking the list");
                   } else {
-                      clientsView.setText("Connected devices: " + n);
+                      clientsView.setText("Connected devices: " + n
+                              + (how.length() > 0 ? "  (" + how + ")" : ""));
                   }
                   double temp = rep.optDouble("temp", -1);
                   extraView.setText(temp > 0 ? "Battery temperature: " + temp + " C" : "");
